@@ -1778,7 +1778,7 @@ function openOrderForm({ newClient = false, clientId = null, order = null, prefi
   else if (cl && (CINFO.get(cl.id).orders.length)) {
     const lastEnd = Math.max(...CINFO.get(cl.id).orders.map(o => calc(o).end));
     start = isoOf(Math.max(lastEnd + 1, TODAY + 1));
-  } else start = isoOf(TODAY + 1);
+  } else start = isoOf(TODAY); // новый клиент — готовим уже сегодня: сразу попадает в список кухни и фасовку
   const v = {
     program: another ? '' : base.program || '', time: base.time || 'утро', courier: order ? order.courier || '' : '', manager: base.manager || '', // продление / ещё программа — курьера заново ставит старший курьер
     // в заказе хранятся дни готовки, в форме — дни доставки (утренний пакет везут на следующий день)
@@ -4652,9 +4652,9 @@ function viewMenu() {
     <span style="flex:1"></span>
     <button class="btn btn-sm ${S.aiCheckBusy ? '' : 'btn-green'}" data-act="aiAllergy" ${S.aiCheckBusy ? 'disabled' : ''}
       title="ИИ сверит блюда каждого клиента с его аллергиями и исключениями">${S.aiCheckBusy ? 'Проверяю…' : 'Проверить аллергии'}</button>
+    <span id="qrSyncBox">${qrSyncHtml(D)}</span>
     <button class="btn btn-sm" data-act="menuCopyPrev">↺ Скопировать с прошлого дня</button>
   </div>
-  <div id="qrSyncBox">${qrSyncHtml(D)}</div>
   <div id="cfBox">${conflictsCard(D)}</div>`;
   const mealInputs = f.meals.map(m => {
     const k = md.k[m.id] || ['', '', '', ''];
@@ -4922,7 +4922,8 @@ const MENU_A5_CSS = `@page { size: A5 portrait; margin: 0; }
   .psheet .mc-meal, .pdf-a5 .mc-meal { margin-top: 18px; } .psheet .mc-mh, .pdf-a5 .mc-mh { font-size: 21px; }
   .psheet .mc-d, .pdf-a5 .mc-d { font-size: 19.5px; } .psheet .mc-k, .pdf-a5 .mc-k { font-size: 16.5px; }
   .psheet .mc-foot, .pdf-a5 .mc-foot { font-size: 21px; }`;
-function printIntoFrame(html, css, inWindow = false, paper = '') {
+// title — имя задания печати: при «Сохранить как PDF» так называется файл
+function printIntoFrame(html, css, inWindow = false, paper = '', title = 'Ели-Худели') {
   const old = $('#printFrame');
   if (old) old.remove();
   const fr = document.createElement('iframe');
@@ -4931,7 +4932,7 @@ function printIntoFrame(html, css, inWindow = false, paper = '') {
   document.body.appendChild(fr);
   const d = fr.contentDocument;
   d.open();
-  d.write(`<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Ели-Худели</title>
+  d.write(`<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>${esc(title)}</title>
     <link rel="stylesheet" href="styles.css"><style>${css}</style></head><body class="printdoc">${html}</body></html>`);
   d.close();
   let done = false;
@@ -4940,7 +4941,7 @@ function printIntoFrame(html, css, inWindow = false, paper = '') {
     done = true;
     try { fitMenuCards(fr.contentDocument); } catch { /* не карточки */ }
     // телефон: готовую страницу — в окно печати Android (там выбирают принтер или «Сохранить как PDF»)
-    if (window.EHAndroid && EHAndroid.print) { EHAndroid.print('ЕлиХудели', '<!doctype html>' + fr.contentDocument.documentElement.outerHTML); return; }
+    if (window.EHAndroid && EHAndroid.print) { EHAndroid.print(title, '<!doctype html>' + fr.contentDocument.documentElement.outerHTML); return; }
     // быстрая печать не даёт выбрать стороны и размер бумаги: готовую страницу — в отдельное окно с обычным окном печати
     if (inWindow) {
       api('POST', '/api/print-window', JSON.stringify({ paper, html: '<!doctype html>' + fr.contentDocument.documentElement.outerHTML }))
@@ -4960,7 +4961,9 @@ const PREVIEW_CSS = `@media screen { html, body { background: #e9eae6 !important
 const PRINT_BASE_CSS = `@page { size: A4 portrait; margin: 8mm; }
   html, body { background: #fff !important; margin: 0; font-family: "Segoe UI", Arial, sans-serif; }
   .no-print, .sidebar { display: none !important; }`;
-async function printDialog({ title, info, html, css, sheets, scale, paper, onPreview }) {
+// pdf — имя файла: в окне рядом с «Печатать» кнопка «PDF». Компьютер делает файл сам (Edge) и открывает папку;
+// телефон и iPhone — окно печати системы, где «Сохранить как PDF» (файл с этим именем), дальше «Поделиться»
+async function printDialog({ title, info, html, css, sheets, scale, paper, onPreview, pdf }) {
   const pr = await printerInfo();
   const sides = pr.quick && !window.EHAndroid; // в окне печати браузера и телефона стороны выбираются там
   return openModal({
@@ -4975,7 +4978,7 @@ async function printDialog({ title, info, html, css, sheets, scale, paper, onPre
       <div class="pr-prev"><iframe id="prFrame" title="Предпросмотр"></iframe></div>
       <div class="muted small mt">Выше — так будет напечатано. ${pr.quick ? 'После «Печатать» листы сразу уйдут на этот принтер. Другой принтер — сделайте его основным в Windows (или выключите быструю печать в «Админ»). С галочкой «Только с одной стороны» откроется окно печати: выключите там двустороннюю печать и нажмите «Печать».'
     : 'После «Печатать» откроется окно печати — там можно выбрать принтер.'}</div>`,
-    foot: `<button class="btn" data-act="closeModal">Отмена</button><button class="btn btn-green" data-m="go">Печатать</button>`,
+    foot: `<button class="btn" data-act="closeModal">Отмена</button>${pdf ? '<button class="btn" data-m="pdf" title="Сохранить PDF — откроется папка с файлом, его можно отправить в Telegram или по почте">PDF</button>' : ''}<button class="btn btn-green" data-m="go">Печатать</button>`,
     onMount(root) {
       root.querySelector('.modal').classList.add('wide');
       const cssOf = () => (typeof css === 'function' ? css(root) : css) || '';
@@ -5007,6 +5010,26 @@ async function printDialog({ title, info, html, css, sheets, scale, paper, onPre
       prev();
       root.addEventListener('change', prev);
       root.addEventListener('input', e => { if (e.target.type === 'number' || e.target.type === 'range') prev(); });
+      $('[data-m="pdf"]', root)?.addEventListener('click', async e => {
+        const plg = root.querySelector('[name="plang"]').value;
+        const h0 = () => (typeof html === 'function' ? html(root) : html);
+        if (window.EHAndroid) { // телефон, iPhone, сайт-версия: PDF делает окно печати системы
+          const h = translateHtml(await trFreeHtml(h0(), plg), plg);
+          closeModal();
+          printIntoFrame(h, PRINT_BASE_CSS + cssOf(), false, '', pdf);
+          toast(EHAndroid.print ? 'В окне печати вверху выберите принтер «Сохранить как PDF» → файл в «Загрузках», его можно отправить'
+            : EHAndroid.desktop ? 'В окне печати выберите «Сохранить как PDF» — файл можно отправить'
+            : 'В окне печати нажмите «Поделиться» (квадрат со стрелкой) → отправьте в Telegram или «Сохранить в Файлы»', 'ok', 9000);
+          return;
+        }
+        e.target.disabled = true; e.target.textContent = 'Готовлю PDF…';
+        try {
+          const h = translateHtml(await trFreeHtml(h0(), plg), plg);
+          const r = await api('POST', '/api/pdf', JSON.stringify({ folder: 'PDF для отправки', files: [{ name: pdf, html: h }], css: PRINT_BASE_CSS + cssOf() }));
+          toast(`PDF готов: «${r.paths[0].split(/[\\/]/).pop()}» — открыта папка, файл можно отправить`, 'ok', 7000);
+        } catch (err) { toast('Не удалось сделать PDF: ' + err.message, 'bad', 8000); }
+        e.target.disabled = false; e.target.textContent = 'PDF';
+      });
       $('[data-m="go"]', root).addEventListener('click', async () => {
         const plg = root.querySelector('[name="plang"]').value;
         const h = translateHtml(await trFreeHtml(typeof html === 'function' ? html(root) : html, plg), plg);
@@ -5216,12 +5239,23 @@ async function publishMenuQr(D) {
   qrBlock(D, true).qrSig = textSig(JSON.stringify(menus));
   persist();
 }
-// кнопка над «Меню дня» (формат с КБЖУ): меню поменяли — выложить на сайт, QR на бирках сразу покажут новое
+// меню на сайт выкладывает сам компьютер, не дожидаясь бирок: бирки печатают и с телефона / iPhone, где выкладки нет, —
+// тогда QR на пакете открывал пустую страницу. Вчера…+3 дня, что отстало от «Меню дня»; при ошибке — повтор через 30 мин
+const qrAutoFail = {};
+async function autoMenuQr() {
+  if (window.EHAndroid || !db || !menuUrl()) return;
+  for (let D = TODAY - 1; D <= TODAY + 3; D++) {
+    if (!qrStale(D) || Date.now() - (qrAutoFail[D] || 0) < 30 * 60e3) continue;
+    try { await publishMenuQr(D); refreshQrSync(); } catch { qrAutoFail[D] = Date.now(); }
+  }
+}
+// кнопка в строке над «Меню дня» (формат с КБЖУ): меню поменяли — выложить на сайт, QR на бирках сразу покажут новое.
+// Место под неё есть всегда (пустая — невидима): раньше плашка появлялась над полями после первой правки,
+// поля съезжали вниз, и следующий клик попадал мимо — блюдо приходилось вписывать второй раз
 function qrSyncHtml(D) {
-  if (!(menuFormat(S.mf) || {}).kbju || !qrStale(D)) return '';
-  return `<div class="warn no-print" style="display:flex;align-items:center;gap:10px;margin-bottom:12px">
-    <span>Меню изменилось — по QR-кодам клиенты пока видят старое.</span><span style="flex:1"></span>
-    <button class="btn btn-green" data-act="qrSync" ${S.qrSyncBusy ? 'disabled' : ''}>${S.qrSyncBusy ? 'Сохраняю…' : `Сохранить изменения QR-код на ${fmt(D).slice(0, 5)}`}</button></div>`;
+  const on = (menuFormat(S.mf) || {}).kbju && qrStale(D);
+  return `<button class="btn btn-sm btn-green" data-act="qrSync" style="${on ? '' : 'visibility:hidden'}" title="Меню изменилось — по QR-кодам клиенты пока видят старое. Программа на компьютере выложит его сама через пару минут, или нажмите сейчас"
+    ${S.qrSyncBusy || !on ? 'disabled' : ''}>${S.qrSyncBusy ? 'Сохраняю…' : `⟳ QR на ${fmt(D).slice(0, 5)}`}</button>`;
 }
 function refreshQrSync() { const el = $('#qrSyncBox'); if (el) el.innerHTML = qrSyncHtml(S.md); }
 // сгенерировать QR на все нужные калоражи; вернёт калоражи, на которые меню не внесено
@@ -5242,7 +5276,8 @@ async function prepareMenuQr(D, progs) {
   if (menuUrl() && progs.length > missing.length) {
     S.qrPub = 'Выкладываю меню на сайт…';
     publishMenuQr(D).then(() => { S.qrPub = 'Меню выложено на сайт — QR-коды откроют его.'; }, e => {
-      S.qrPub = `Не удалось выложить меню на сайт: ${e.message}. QR-коды не откроют меню, пока его не выложат (кнопка в «Меню дня»).`;
+      S.qrPub = window.EHAndroid ? '⚠ С телефона меню на сайт не выкладывается — его выложит программа на компьютере (сама, через пару минут после открытия). Пока она не открыта, QR-коды показывают пустую страницу.'
+        : `⚠ Не удалось выложить меню на сайт: ${e.message}. QR-коды не откроют меню, пока его не выложат (кнопка в «Меню дня»).`;
     }).then(() => { const el = $('#qrPub'); if (el) el.textContent = S.qrPub; });
   }
   return missing;
@@ -5304,6 +5339,7 @@ async function printLabels(kind) {
   await printDialog({
     title: `бирки ${kind === 'new' ? 'новеньких' : 'на все пакеты'} — ${items.length} шт. на ${fmt(D)}`,
     sheets: Math.ceil(items.length / labelPer(std.length && labelQrOn())),
+    pdf: `Бирки ${kind === 'new' ? 'новеньких ' : ''}на ${fmt(D)} (${items.length} шт)`,
     info: `<div class="form mt">${themeSelect()}
         ${std.length ? `<label class="field full checks"><label><input type="checkbox" name="lqr" ${labelQrOn() ? 'checked' : ''}> QR-код с меню на бирках стандарта
           (снимите галочку — режим «QR нет»: текст по центру бирки)</label></label>` : ''}</div>
@@ -5415,6 +5451,7 @@ async function printBlankLabels() {
       return labelSheets(withQr, th, labelPer(true)) + labelSheets(plain, th, labelPer(false));
     },
     css: LABEL_CSS,
+    pdf: `Пустые бирки на ${fmt(S.pd)}`,
     // клик по бирке в предпросмотре — правка только этой бирки
     onPreview: (doc, root) => {
       const s = doc.createElement('style');
@@ -9802,6 +9839,8 @@ const toastRaw = (msg, cls, ms) => toast(trStr(msg), cls, ms);
   startSaver();
   setTimeout(checkAppUpdate, 4000);
   setInterval(checkAppUpdate, 20 * 60e3);
+  setTimeout(autoMenuQr, 15000);
+  setInterval(autoMenuQr, 3 * 60e3);
   askOperator(false);
   if (operator()) maybeRemind();
   setInterval(() => {
