@@ -771,8 +771,47 @@ function audit(text, { sev = 'info', kind = 'other', cid = '', days = 0 } = {}) 
   db.audit.push({ at: localIso(), who: operator(), role: realRole(), kind, cid, days, text: text + (night ? ' (ночью)' : ''), sev: night ? 'warn' : sev });
   if (db.audit.length > 5000) db.audit = db.audit.slice(-5000);
 }
+// «До / После» в журнале: при каждой записи сравниваем клиентов и заказы с прошлым снимком — что добавили, убрали, поменяли
+const SNAP = { db: null, c: new Map(), o: new Map() };
+const SNAP_SKIP = new Set(['updatedAt', 'createdAt', 'ctagsAt']);
+const SNAP_MAX = 30; // в одну запись журнала — не больше 30 карточек (массовые правки — только счётчик)
+function snapAll() {
+  SNAP.db = db; SNAP.c = new Map(db.clients.map(x => [x.id, JSON.stringify(x)])); SNAP.o = new Map(db.orders.map(x => [x.id, JSON.stringify(x)]));
+}
+function snapDiff() {
+  if (SNAP.db !== db) { snapAll(); return null; } // база пришла заново (облако, загрузка) — не наша правка
+  const out = [];
+  let more = 0;
+  const cut = v => { const s = v == null ? '' : typeof v === 'string' ? v : JSON.stringify(v); return s.length > 300 ? s.slice(0, 300) + '…' : s; };
+  const scan = (list, map, t) => {
+    const seen = new Set();
+    for (const x of list) {
+      seen.add(x.id);
+      const was = map.get(x.id), now = JSON.stringify(x);
+      if (was === now) continue;
+      map.set(x.id, now);
+      const cid = t === 'c' ? x.id : x.clientId;
+      if (out.length >= SNAP_MAX) { more++; continue; }
+      if (!was) { out.push({ t, op: 'add', id: x.id, cid, f: Object.fromEntries(Object.keys(x).filter(k => !SNAP_SKIP.has(k) && x[k] != null && x[k] !== '' && !(Array.isArray(x[k]) && !x[k].length)).map(k => [k, ['', cut(x[k])]])) }); continue; }
+      const p = JSON.parse(was), f = {};
+      for (const k of new Set([...Object.keys(p), ...Object.keys(x)])) if (!SNAP_SKIP.has(k) && cut(p[k]) !== cut(x[k])) f[k] = [cut(p[k]), cut(x[k])];
+      if (Object.keys(f).length) out.push({ t, op: 'edit', id: x.id, cid, f });
+    }
+    for (const [id, s] of [...map]) {
+      if (seen.has(id)) continue;
+      map.delete(id);
+      if (out.length >= SNAP_MAX) { more++; continue; }
+      const p = JSON.parse(s);
+      out.push({ t, op: 'del', id, cid: t === 'c' ? id : p.clientId, f: Object.fromEntries(['name', 'phone', 'program', 'start', 'days', 'courier'].filter(k => p[k]).map(k => [k, [cut(p[k]), '']])) });
+    }
+  };
+  scan(db.clients, SNAP.c, 'c');
+  scan(db.orders, SNAP.o, 'o');
+  return out.length || more ? { list: out, more } : null;
+}
 function addLog(text, type) {
-  db.log.push({ at: localIso(), who: operator(), text, ...(type ? { type } : {}) });
+  const ch = snapDiff();
+  db.log.push({ at: localIso(), who: operator(), text, ...(type ? { type } : {}), ...(ch ? { ch } : {}) });
   if (db.log.length > 3000) db.log = db.log.slice(-3000);
 }
 function commit(logText) {
@@ -923,7 +962,7 @@ function viewClients() {
         <a data-act="clientsTemplate"><b>Пустая таблица для новых клиентов</b><span>заполните её в Excel и загрузите обратно пунктом выше</span></a>
       </div></div>
     <button class="btn" data-act="transferDays" title="Клиент отдаёт часть оставшихся дней другому клиенту (или новому) — это не продажа">⇆ Передача дней</button>
-    <button class="btn" data-act="chatEdits" title="Вставьте сообщения менеджеров из чата — ИИ внесёт правки клиентам и добавит новых, спросив перед каждым">Правки из чата (ИИ)</button>
+    <button class="btn" data-act="chatEdits" title="Вставьте сообщения менеджеров из чата — ИИ внесёт правки клиентам и добавит новых, спросив перед каждым. Можно вставить скриншот">Правки (ИИ)</button>
     <button class="btn btn-green" data-act="newClient">+ Новый клиент</button>
   </div>
   <div class="stats">
@@ -1563,18 +1602,42 @@ function planChatTransfer(a) {
   };
 }
 
+// названия полей правки — для «Отредактировать» прямо в окне «Правки (ИИ)»
+const CHG_NAMES = { allergen_add: 'Аллерген / исключения', cook_from: 'Готовить с', freeze: 'Заморозка', time: 'Время доставки', program: 'Программа', days_add: 'Добавить дней',
+  manager: 'Ответственный', schedule: 'График по датам', phone: 'Телефон', address: 'Адрес', comment: 'Заметка', other: 'Другое' };
+const CHG_FIELDS = { text: 'текст', value: 'значение', date: 'дата', from: 'с', to: 'по', basis: 'дата чего (готовка / доставка)' };
+// скриншот → JPEG не больше 1600 px по длинной стороне (ИИ читает текст так же, а запрос в разы меньше)
+function shrinkImage(file) {
+  return new Promise((ok, bad) => {
+    const url = URL.createObjectURL(file), im = new Image();
+    im.onload = () => {
+      const k = Math.min(1, 1600 / Math.max(im.width, im.height)), c = document.createElement('canvas');
+      c.width = Math.round(im.width * k); c.height = Math.round(im.height * k);
+      c.getContext('2d').drawImage(im, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      const src = c.toDataURL('image/jpeg', 0.85);
+      ok({ mime: 'image/jpeg', data: src.split(',')[1], src });
+    };
+    im.onerror = () => { URL.revokeObjectURL(url); bad(new Error('не получилось открыть картинку')); };
+    im.src = url;
+  });
+}
 function openChatEdits() {
-  const st = { text: '', acts: null, notes: '' };
+  const st = { text: '', acts: null, notes: '', img: null };
   const view = () => {
     if (!st.acts) {
       return {
-        title: 'Правки из чата (ИИ)',
+        title: 'Правки (ИИ)',
         body: `<div class="muted small" style="margin-bottom:8px">Вставьте сообщения менеджеров как есть — с именами отправителей и временем, можно несколько сразу:
           правки клиентам (аллергены, корректировки, «на готовку 17.11», заморозка, время, смена программы), новых клиентов (ФИО, телефон, адрес, программа, дни, дата 1-й готовки)
           и передачу дней от одного клиента другому (это не продажа).
-          ИИ покажет, что сделает, и по каждому клиенту спросит «Применять?». Оплату не вносит.</div>
-          <textarea class="input" rows="14" data-m="text" placeholder="[13:46, 16.11.2026] Амина: Тожиходжаева Махизар&#10;Добавить аллерген❗️ исключить утку">${esc(st.text)}</textarea>`,
-        foot: `<button class="btn" data-act="closeModal">Отмена</button><button class="btn btn-green" data-m="parse">Разобрать (ИИ)</button>`,
+          ИИ покажет, что сделает: «Применить» — внести как есть, «Отредактировать» — сначала поправить. Оплату не вносит.<br>
+          Можно вставить <b>скриншот</b> переписки (Ctrl+V в поле ниже или кнопка «Скриншот…»).</div>
+          <textarea class="input" rows="14" data-m="text" placeholder="[13:46, 16.11.2026] Амина: Тожиходжаева Махизар&#10;Добавить аллерген❗️ исключить утку">${esc(st.text)}</textarea>
+          ${st.img ? `<div class="row mt" style="gap:8px;align-items:flex-start"><img src="${st.img.src}" alt="скриншот" style="max-height:160px;max-width:60%;border:1px solid var(--line,#ddd);border-radius:6px">
+            <button class="btn btn-sm" data-m="imgOff">Убрать скриншот</button></div>` : ''}
+          <input type="file" accept="image/*" data-m="imgFile" hidden>`,
+        foot: `<button class="btn" data-act="closeModal">Отмена</button><button class="btn" data-m="imgPick">Скриншот…</button><button class="btn btn-green" data-m="parse">Разобрать (ИИ)</button>`,
       };
     }
     const cards = st.acts.map((a, i) => {
@@ -1590,6 +1653,7 @@ function openChatEdits() {
       } else {
         const cl = a.cid ? CLIENTS.get(a.cid) : null;
         rows = cl ? planChatEdit(cl, a.changes) : [{ t: 'Клиент не найден в базе — выберите его в списке', cls: 'warn' }];
+        if (cl && !(a.changes || []).length) rows = [{ t: 'Правок не осталось', cls: 'muted' }];
         can = rows.some(r => r.fn);
       }
       const pick = a.kind === 'transfer'
@@ -1603,20 +1667,25 @@ function openChatEdits() {
         : `<label class="small">Клиент: <select class="input" data-m="cl" data-i="${i}" style="width:auto;padding:3px 8px">
             <option value="">— не найден —</option>${a.cands.map(c => `<option value="${esc(c.id)}" ${c.id === a.cid ? 'selected' : ''}>${sameName(c, a.name) ? '' : '? '}${esc(c.name)} · ${esc(STATUS[CINFO.get(c.id).status].toLowerCase())}${c.phone ? ' · ' + esc(firstLine(c.phone)) : ''}</option>`).join('')}</select></label>`;
       const foot = a.status === 'done' ? '<span class="tag first">✓ применено</span>'
-        : a.status === 'skip' ? '<span class="tag off">не применено — открыта карточка</span>'
-          : `<span class="muted">Применять правки?</span> <button class="btn btn-sm btn-green" data-m="yes" data-i="${i}" ${can ? '' : 'disabled'}>Да</button>
-             <button class="btn btn-sm" data-m="no" data-i="${i}">Нет</button>`;
+        : a.status === 'skip' ? '<span class="tag off">открыто для редактирования — сохраните в том окне</span>'
+          : `<button class="btn btn-sm btn-green" data-m="yes" data-i="${i}" ${can ? '' : 'disabled'}>Применить</button>
+             <button class="btn btn-sm" data-m="${a.kind === 'edit' ? 'ed' : 'no'}" data-i="${i}">${a.kind === 'edit' && a.editing ? 'Готово' : 'Отредактировать'}</button>`;
+      // «Отредактировать» у правки — поля прямо здесь: поправили, «Применить»
+      const edit = a.kind === 'edit' && a.editing && !a.status ? `<div class="mt" style="display:grid;gap:6px">${(a.changes || []).map((c, j) => `<div class="row small" style="gap:6px;align-items:center;flex-wrap:wrap">
+          <b style="min-width:150px">${esc(CHG_NAMES[c.type] || c.type)}</b>${Object.keys(c).filter(f => f !== 'type' && (c[f] == null || typeof c[f] !== 'object')).map(f => `<label class="row" style="gap:4px">${esc(CHG_FIELDS[f] || f)}
+            <input class="input" data-m="chg" data-i="${i}" data-j="${j}" data-f="${esc(f)}" value="${esc(c[f] == null ? '' : String(c[f]))}" style="width:${f === 'text' ? 260 : 130}px;padding:3px 8px"></label>`).join('')}
+          <button class="btn btn-sm" data-m="chgDel" data-i="${i}" data-j="${j}" title="Не вносить эту правку">×</button></div>`).join('')}</div>` : '';
       return `<div class="card" style="margin-bottom:10px;${a.status ? 'opacity:.6' : ''}">${head}
         ${a.status ? '' : `<div class="mt">${pick}</div>`}
         <div class="muted small mt">${a.kind === 'new' ? 'Сделаю:' : 'Я сделаю так:'}</div>
         <ul style="margin:4px 0 8px 18px;padding:0">${rows.map(r => `<li class="${r.cls === 'warn' ? 'warn-t' : r.cls === 'muted' ? 'muted' : ''}" style="${r.cls === 'warn' ? 'color:var(--red,#c0392b)' : ''}">${r.t}</li>`).join('')}</ul>
-        <div class="row" style="gap:8px;align-items:center">${foot}</div></div>`;
+        ${edit}<div class="row mt" style="gap:8px;align-items:center">${foot}</div></div>`;
     }).join('');
     const left = st.acts.filter(a => !a.status).length;
     return {
-      title: 'Правки из чата (ИИ)',
+      title: 'Правки (ИИ)',
       body: `${cards || '<div class="warn">ИИ не нашёл в сообщениях правок или новых клиентов.</div>'}${st.notes ? `<div class="muted small">ИИ: ${esc(st.notes)}</div>` : ''}`,
-      foot: `<button class="btn" data-m="back">← Изменить текст</button>${left > 1 ? `<button class="btn btn-green" data-m="yesAll">Да — применить всё (${left})</button>` : ''}
+      foot: `<button class="btn" data-m="back">← Изменить текст</button>${left > 1 ? `<button class="btn btn-green" data-m="yesAll">Применить всё (${left})</button>` : ''}
         <button class="btn" data-act="closeModal">Готово</button>`,
     };
   };
@@ -1657,14 +1726,29 @@ function openChatEdits() {
   };
   openModal({ wide: true, ...view(), onMount(root, m) {
     const ta = $('[data-m="text"]', root);
-    if (ta) { ta.addEventListener('input', () => { st.text = ta.value; }); ta.focus(); }
     const redraw = () => fillModal(m, view());
+    const setImg = async f => { try { st.img = await shrinkImage(f); redraw(); } catch (err) { toast('Скриншот: ' + err.message, 'bad'); } };
+    if (ta) {
+      ta.addEventListener('input', () => { st.text = ta.value; });
+      ta.addEventListener('paste', e => { const f = [...(e.clipboardData?.files || [])].find(x => /^image\//.test(x.type)); if (f) { e.preventDefault(); setImg(f); } });
+      ta.focus();
+    }
+    $('[data-m="imgPick"]', root)?.addEventListener('click', () => $('[data-m="imgFile"]', root).click());
+    $('[data-m="imgFile"]', root)?.addEventListener('change', e => { if (e.target.files[0]) setImg(e.target.files[0]); });
+    $('[data-m="imgOff"]', root)?.addEventListener('click', () => { st.img = null; redraw(); });
+    root.querySelectorAll('[data-m="ed"]').forEach(el => el.addEventListener('click', () => { const a = st.acts[+el.dataset.i]; a.editing = !a.editing; redraw(); }));
+    root.querySelectorAll('[data-m="chg"]').forEach(el => {
+      el.addEventListener('input', () => { st.acts[+el.dataset.i].changes[+el.dataset.j][el.dataset.f] = el.value.trim() || null; });
+      el.addEventListener('change', redraw); // план «Я сделаю так» — по исправленному
+    });
+    root.querySelectorAll('[data-m="chgDel"]').forEach(el => el.addEventListener('click', () => { st.acts[+el.dataset.i].changes.splice(+el.dataset.j, 1); redraw(); }));
     $('[data-m="back"]', root)?.addEventListener('click', () => { st.acts = null; redraw(); });
     root.querySelectorAll('[data-m="cl"]').forEach(el => el.addEventListener('change', () => { st.acts[+el.dataset.i].cid = el.value; redraw(); }));
     root.querySelectorAll('[data-m="to"]').forEach(el => el.addEventListener('change', () => { st.acts[+el.dataset.i].toCid = el.value; redraw(); }));
     root.querySelectorAll('[data-m="yes"]').forEach(el => el.addEventListener('click', () => {
       const a = st.acts[+el.dataset.i];
-      if (!applyOne(a)) { toast('Нечего применять — нажмите «Нет» и поправьте в карточке', 'bad'); return; }
+      if (!gate('clients.edit', true)) return; // база у другого — иначе «применено», а сохранить нельзя
+      if (!applyOne(a)) { toast('Нечего применять — нажмите «Отредактировать»', 'bad'); return; }
       a.status = 'done';
       commit(a.log);
       toast('Применено: ' + (a.name || ''), 'ok');
@@ -1684,6 +1768,7 @@ function openChatEdits() {
       else toast('Клиент не найден — найдите его в «Клиентах» поиском', 'bad', 6000);
     }));
     $('[data-m="yesAll"]', root)?.addEventListener('click', () => {
+      if (!gate('clients.edit', true)) return;
       const done = [];
       for (const a of st.acts.filter(x => !x.status)) if (applyOne(a)) { a.status = 'done'; done.push(a.log); }
       if (done.length) { done.slice(0, -1).forEach(t => addLog(t)); commit(done[done.length - 1]); }
@@ -1691,7 +1776,7 @@ function openChatEdits() {
       redraw();
     });
     $('[data-m="parse"]', root)?.addEventListener('click', async e => {
-      if (!st.text.trim()) { toast('Вставьте сообщения', 'bad'); return; }
+      if (!st.text.trim() && !st.img) { toast('Вставьте сообщения или скриншот', 'bad'); return; }
       if (!S.ai || !S.ai.hasKey) { toast('ИИ не подключён (ключ в «Админ» → «ИИ»)', 'bad', 6000); return; }
       e.target.disabled = true;
       e.target.textContent = 'ИИ разбирает…';
@@ -1728,13 +1813,13 @@ function openChatEdits() {
 - Передача дней — клиент отдаёт свои оставшиеся дни другому человеку («передача дней», «передать дни», «переводим дни с … на …», «дни Иванова отдаём Петрову», «переданные дни», «от кого: … кому: …») — kind "transfer", НЕ "new" и НЕ "edit", даже если у получателя есть телефон, адрес и программа:
   from_name — у кого забрать дни (пусто, если не сказано); to_name, to_phone, to_address — кому (как у нового клиента); days — сколько дней передают;
   start — с какой даты готовить получателю; time — «утро» или «вечер»; program — программа, если указана; manager — только если прямо написано «ответственный …», иначе пусто.
-Сообщения:
+${st.img ? 'Сообщения — на приложенном скриншоте переписки (прочитай весь текст на нём: имя отправителя над сообщением, время у сообщения)' + (st.text.trim() ? ' и в тексте ниже' : '') + '.\n' : ''}Сообщения:
 """
 ${st.text.trim()}
 """
 Ответь только JSON: {"actions":[{"kind":"edit","name":"","sender":"","changes":[{"type":"allergen_add","text":""},{"type":"freeze","from":"","to":null,"basis":"готовка"}]},{"kind":"new","name":"","sender":"","phone":"","address":"","program":"","days":0,"start":"","start_basis":"готовка","time":"утро","days_off":[],"deliveries":[{"date":"","time":"утро"}],"cook_days":[],"allergen":"","manager":""},{"kind":"transfer","sender":"","from_name":"","to_name":"","to_phone":"","to_address":"","days":0,"start":"","time":"утро","program":"","manager":""}],"notes":"что не понял, коротко, или пусто"}`;
       try {
-        const res = await api('POST', '/api/ai/generate', JSON.stringify({ prompt }));
+        const res = await api('POST', '/api/ai/generate', JSON.stringify({ prompt, ...(st.img ? { image: { mime: st.img.mime, data: st.img.data } } : {}) }));
         const j0 = JSON.parse(String(res.text).replace(/^```(?:json)?|```$/gm, '').trim());
         const j = Array.isArray(j0) ? { actions: j0 } : j0;
         // кто написал — по заголовку «[13:46, 16.11.2026] Амина:» перед именем клиента (ИИ любит приписывать соседнего);
@@ -1747,14 +1832,14 @@ ${st.text.trim()}
         };
         st.acts = (Array.isArray(j.actions) ? j.actions : []).filter(a => a && (a.name || a.phone || a.to_name || a.to_phone)).map(a => {
           if (a.kind === 'transfer') {
-            a.sender = senderOf(a.to_name || a.from_name);
+            a.sender = heads.length ? senderOf(a.to_name || a.from_name) : String(a.sender || ''); // скриншот — отправителя читает ИИ
             let cands = String(a.from_name || '').trim() ? findClientsByName(a.from_name, '').slice(0, 6) : [], approx = false;
             if (!cands.length && String(a.from_name || '').trim()) { cands = findClientsApprox(a.from_name); approx = cands.length > 0; }
             const toCands = findClientsByName(a.to_name, a.to_phone).slice(0, 6);
             const same = c => (phoneKey(a.to_phone) && phoneKey(c.phone) === phoneKey(a.to_phone)) || soundKey(c.name) === soundKey(a.to_name);
             return { ...a, kind: 'transfer', cands, approx, cid: cands[0]?.id || '', toCands, toCid: toCands.find(same)?.id || '', status: '' };
           }
-          a.sender = senderOf(a.name);
+          a.sender = heads.length ? senderOf(a.name) : String(a.sender || '');
           const kind = a.kind === 'new' ? 'new' : 'edit';
           let cands = findClientsByName(a.name, kind === 'new' ? a.phone : '').slice(0, 6), approx = false;
           // правка: по имени никого — ищем похожих, но в окне они с «?» (проверить, тот ли клиент)
@@ -3124,10 +3209,41 @@ function openFindReturners() {
     },
   });
 }
+// 14.12 старший курьер слил всех курьеров в «.» → «ЕХ» → «Неблогадарная Компания»: возвращаем, как было перед этим (облачная копия 14.12 11:04
+// + его же переназначения 14:37–14:44). Меняем только то, что всё ещё «Неблогадарная Компания», — остальные правки после 14.12 целы
+async function fixCouriers1214() {
+  if (db.meta.mig?.courier1214 || readOnly() || (S.sync && S.sync.connected && S.sync.mode !== 'owner')) return;
+  let f;
+  try { f = await (await fetch('fix_couriers_1214.json', { cache: 'no-store' })).json(); } catch { return; } // нет файла (iPhone) — сделает компьютер
+  if (db.meta.mig?.courier1214 || !db.lists.couriers.includes(f.from) && !db.orders.some(o => o.courier === f.from)) {
+    db.meta.mig = db.meta.mig || {}; if (!db.meta.mig.courier1214) { db.meta.mig.courier1214 = localIso(); persist(); } return;
+  }
+  const cm = new Map(), om = new Map();
+  for (const [k, ids] of Object.entries(f.clients)) for (const id of ids) cm.set(id, k);
+  for (const [k, ids] of Object.entries(f.orders)) for (const id of ids) om.set(id, k);
+  let nc = 0, no = 0;
+  for (const c of db.clients) if (c.courier === f.from && cm.has(c.id)) { c.courier = cm.get(c.id); touch(c); nc++; }
+  for (const o of db.orders) {
+    if (o.courier !== f.from) continue;
+    const v = om.get(o.id) || cm.get(o.clientId);
+    if (v) { o.courier = v; touch(o); no++; }
+  }
+  const left = db.orders.some(o => o.courier === f.from) || db.clients.some(c => c.courier === f.from);
+  db.lists.couriers = uniq([...f.list, ...db.lists.couriers.filter(x => x !== f.from || left)]);
+  db.meta.mig.courier1214 = localIso();
+  DELIV = new Map();
+  commit(`Курьеры возвращены, как было 14.12 до замены на «ЕХ» / «${f.from}»: клиентов ${nc}, заказов ${no}`);
+  toast(`Курьеры возвращены: клиентов ${nc}, заказов ${no}`, 'ok', 8000);
+}
 // разовые переносы данных при обновлении программы
 function migrate() {
   db.meta.mig = db.meta.mig || {};
   let changed = false;
+  if (!db.meta.mig.vhub) { // «Хаб печати» стал правом в «Роли и доступы» — кто видел хаб, тот и видит (дальше управляющая решает сама)
+    for (const r of Object.values(db.settings.roles || {})) if (r && Array.isArray(r.perms) && !r.perms.includes('v.hub')) r.perms.push('v.hub');
+    db.meta.mig.vhub = localIso();
+    changed = true;
+  }
   if (!db.meta.mig.planTable) { // таблица процентов офиса: план 55,5 млн, 1 тенге = 25 сум
     const tiers = [[10000000, 2], [15000000, 2], [27750000, 5.4], [35000000, 5.4], [44500000, 6.5], [50000000, 6.5], [55500000, 7], [60000000, 7]].map(([from, pct]) => ({ from, pct }));
     if (!db.finance.srules.some(r => r.id === 'sr_plan')) db.finance.srules.push({ id: 'sr_plan', name: 'План продаж', plan: 55500000, fx: 25, tiers, updatedAt: localIso() });
@@ -4036,7 +4152,7 @@ function viewPacking() {
       <div class="row"><button class="btn" data-act="printPacking" title="Та же таблица, что и в Excel">Печать</button>
         <button class="btn" data-act="printChecklist" title="Чек-листы комплектации пакетов: конвейер и индивидуальное меню — по приёмам пищи каждого клиента">Чек-листы</button>
         <select class="input" data-bind="plang" title="Язык печати и Excel: надписи переводит словарь программы, аллергены — ИИ" style="width:auto;padding:4px 8px">${Object.entries(LANGS).map(([k, l]) => `<option value="${k}" ${(lsGet('eh_plang') || 'ru') === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
-        <button class="btn btn-green" data-act="exportPacking">Excel: фасовка</button>
+        <button class="btn btn-green" data-act="kitchenList" title="Таблица фасовки для кухни — сохранить файлом: PDF, Excel или Word">Список кухни</button>
         <button class="btn" data-act="aiAllergens" ${S.alBusy ? 'disabled' : ''} title="ИИ покажет, как переписать аллергены понятно, без изменения смысла; применится только то, что отметите">${S.alBusy ? 'ИИ оформляет…' : 'Оформить аллергены (ИИ)'}</button></div>
       <div class="row mt"><button class="btn btn-green" data-act="labels" data-k="all">Бирки на все пакеты (${all.length})</button>
         ${newcomersOn(D).size ? `<button class="btn btn-red" data-act="labels" data-k="new">Распечатать бирки новеньких (${newcomersOn(D).size})</button>` : ''}
@@ -5178,7 +5294,10 @@ async function printDialog({ title, info, html, css, sheets, scale, paper, onPre
         ${scale ? `<b>Масштаб</b><span class="pr-scale"><input type="range" name="pscale" min="60" max="160" step="5" value="${scale}"><b id="prScaleV">${scale}%</b> · листов примерно: <b id="prPages">…</b></span>` : ''}
         <b>Язык печати</b><span><select class="input" name="plang" style="padding:3px 8px">${Object.entries(LANGS).map(([k, l]) => `<option value="${k}" ${(lsGet('eh_plang') || 'ru') === k ? 'selected' : ''}>${l}</option>`).join('')}</select></span>
         <b>Принтер</b><span>${esc(pr.name || (window.EHAndroid ? 'выберите в окне печати телефона' : 'принтер по умолчанию в Windows'))}</span>
-        ${sides ? `<b>Стороны</b><span><label class="row small" style="gap:6px"><input type="checkbox" name="oneside" ${lsGet('eh_oneside') === '1' ? 'checked' : ''}> Только с одной стороны</label></span>` : ''}</div>
+        ${sides ? `<b>Стороны</b><span><label class="row small" style="gap:6px"><input type="checkbox" name="oneside" ${lsGet('eh_oneside') === '1' ? 'checked' : ''}> Только с одной стороны</label></span>` : ''}
+        ${hubCanSend() ? `<b>Хаб</b><span><label class="row small" style="gap:6px"><input type="checkbox" name="viahub" ${lsGet('eh_viahub') !== '0' ? 'checked' : ''}> Печатать через хаб</label> <span class="muted small" id="hubState">проверяю хаб…</span>
+          <span class="row small" id="hubOpts" style="gap:6px;margin-top:4px" ${lsGet('eh_viahub') !== '0' ? '' : 'hidden'}>Копий <input class="input" type="number" name="hcopies" min="1" max="50" value="1" style="width:64px">
+            Страницы <input class="input" name="hpages" placeholder="все" title="Например: 1-3, 5 — пусто: все страницы" style="width:110px"></span></span>` : ''}</div>
       ${info || ''}
       <div class="pr-prev"><iframe id="prFrame" title="Предпросмотр"></iframe></div>
       <div class="muted small mt">Выше — так будет напечатано. ${pr.quick ? 'После «Печатать» листы сразу уйдут на этот принтер. Другой принтер — сделайте его основным в Windows (или выключите быструю печать в «Админ»). С галочкой «Только с одной стороны» откроется окно печати: выключите там двустороннюю печать и нажмите «Печать».'
@@ -5213,8 +5332,18 @@ async function printDialog({ title, info, html, css, sheets, scale, paper, onPre
         }, 350);
       };
       prev();
-      root.addEventListener('change', prev);
-      root.addEventListener('input', e => { if (e.target.type === 'number' || e.target.type === 'range') prev(); });
+      const hubOff = () => { const c = root.querySelector('[name="viahub"]'); if (c && c.checked && lsGet('eh_viahub') !== '1') { c.checked = false; $('#hubOpts', root).hidden = true; } };
+      if (hubCanSend()) hubBeatRead().then(b => { // хаб не на связи — печатаем здесь, если сами не выбрали «через хаб»
+        hubLowNote(b);
+        $('#hubState', root).textContent = hubOnline(b) ? `на связи · ${b.printer}${b.batt >= 0 ? ' · зарядка ' + b.batt + '%' : ''}` : b ? `вне сети с ${hubSeen(b)}` : 'хаба ещё нет — установите «Хаб печати»';
+        if (!hubOnline(b)) hubOff();
+      }, () => { $('#hubState', root).textContent = 'нет связи с облаком'; hubOff(); });
+      const HUBF = ['viahub', 'hcopies', 'hpages']; // поля хаба на предпросмотр не влияют
+      root.addEventListener('change', e => {
+        if (e.target.name === 'viahub') { $('#hubOpts', root).hidden = !e.target.checked; lsSet('eh_viahub', e.target.checked ? '1' : '0'); }
+        if (!HUBF.includes(e.target.name)) prev();
+      });
+      root.addEventListener('input', e => { if ((e.target.type === 'number' || e.target.type === 'range') && !HUBF.includes(e.target.name)) prev(); });
       $('[data-m="pdf"]', root)?.addEventListener('click', async e => {
         const plg = root.querySelector('[name="plang"]').value;
         const h0 = () => (typeof html === 'function' ? html(root) : html);
@@ -5240,7 +5369,19 @@ async function printDialog({ title, info, html, css, sheets, scale, paper, onPre
         const h = translateHtml(await trFreeHtml(typeof html === 'function' ? html(root) : html, plg), plg);
         const oneSide = !!root.querySelector('[name="oneside"]')?.checked;
         if (sides) lsSet('eh_oneside', oneSide ? '1' : '');
+        const viaHub = !!root.querySelector('[name="viahub"]')?.checked;
+        let hopt = {};
+        if (viaHub) { // неверные страницы — сказать до закрытия окна
+          try { hopt = { copies: root.querySelector('[name="hcopies"]').value, pages: hubPages(root.querySelector('[name="hpages"]').value) }; } catch (err) { toast('Ошибка: ' + err.message, 'bad', 7000); return; }
+        }
         closeModal();
+        if (viaHub) { // готовая страница — в очередь хаба; состояние — всплывающими строками и в меню «Хаб»
+          const doc = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>${esc(pdf || 'Ели-Худели')}</title><link rel="stylesheet" href="styles.css">
+            <style>${PRINT_BASE_CSS}${cssOf()}</style></head><body class="printdoc">${h}<script>${FIT_MENU_JS}; fitMenuCards(document);</script></body></html>`;
+          toast('Отправляю в хаб…', 'ok');
+          try { await hubSend(title, doc, paper?.(root) === 'a5' ? 'a5' : '', hopt); toast('Отправлено в хаб — состояние в меню «Хаб»', 'ok'); } catch (err) { toast('Ошибка: не удалось отправить в хаб — ' + err.message, 'bad', 9000); }
+          return;
+        }
         const a5 = sides && paper?.(root) === 'a5'; // бумагу выбирает принтер, а не страница: A5 выбирают в окне печати
         printIntoFrame(h, PRINT_BASE_CSS + cssOf(), oneSide || a5, a5 ? 'a5' : '');
         toast(a5 ? 'В окне печати выберите размер бумаги A5' : pr.quick && !oneSide ? 'Отправлено на печать' : 'Открываю окно печати…', 'ok', a5 ? 7000 : undefined);
@@ -7641,10 +7782,75 @@ function logTimeline(entries) {
     <div class="tl-day">${esc(dayTitle(day))} <span class="muted small">· ${list.length}</span></div>
     ${list.map(l => {
     const ty = logType(l);
+    const cid = logCid(l), key = l.at + '|' + l.text.slice(0, 40), open = S.jOpen === key;
     return `<div class="tl-row tl-${ty}"><span class="tl-time">${l.at.slice(11, 16)}</span>
         <span class="tl-ico" title="${LOG_TYPES[ty][1]}">${LOG_TYPES[ty][0]}</span>
-        <span class="tl-text">${esc(l.text)}</span>${l.who ? chip('managers', l.who) : ''}</div>`;
+        <span class="tl-text">${esc(l.text)}${cid || l.ch ? `<span class="tl-acts no-print">${cid ? `<a data-act="jClient" data-id="${esc(cid)}" title="Открыть карточку клиента">→ клиент</a>` : ''}${l.ch ? `<a data-act="jDiff" data-k="${esc(key)}" title="Что конкретно изменилось">${open ? 'скрыть' : 'до / после'}</a>` : ''}</span>` : ''}</span>${l.who ? chip('managers', l.who) : ''}</div>
+      ${open && l.ch ? logDiffHtml(l.ch) : ''}`;
   }).join('')}`).join('');
+}
+// клиент записи журнала: из «До / После», а у старых записей — по ФИО в тексте («Продление: Хан Камила, …»)
+let LOG_NAMES = null;
+function logCid(l) {
+  const c = l.ch && l.ch.list.find(x => x.cid && CLIENTS.get(x.cid));
+  if (c) return c.cid;
+  if (!LOG_NAMES || LOG_NAMES.db !== db || LOG_NAMES.n !== db.clients.length) {
+    const m = new Map();
+    for (const x of db.clients) { const k = nameKey(x.name); if (k.includes(' ')) m.set(k, m.has(k) ? '' : x.id); } // тёзки — не угадываем
+    LOG_NAMES = { db, n: db.clients.length, m };
+  }
+  const segs = l.text.split(/[:;,()«»—]| - /).map(s => nameKey(s.trim())).filter(s => s.includes(' '));
+  for (const s of segs) { const id = LOG_NAMES.m.get(s); if (id) return id; }
+  return '';
+}
+// «До / После» простыми словами: служебные поля не показываем, значения — как в карточке
+const DIFF_NAMES = { name: 'ФИО', phone: 'Телефон', address: 'Адрес', comment: 'Комментарий', courier: 'Курьер', manager: 'Ответственный', time: 'Время доставки', allergen: 'Аллерген',
+  program: 'Программа', start: 'Начало', days: 'Пакетов (дней)', freezes: 'Заморозки', skips: 'Пропуски', stopped: 'Остановлен', note: 'Примечание к заказу', weekdays: 'Дни готовки',
+  tags: 'Пометки', ctags: 'Теги для курьера', soldAt: 'Дата продажи', saleKind: 'Продажа', transfer: 'Передача дней', subs: 'Замены курьера', deliveries: 'Даты доставки', persons: 'Порций',
+  dayMode: 'Дни доставки', holidays: 'В праздники', openStart: 'Дата готовки', menuExtra: 'Меню клиента', profile: 'Профиль клиента' };
+const DIFF_HIDE = new Set(['id', 'clientId', 'holidayCal', 'aiAllow', 'ctagsAt', 'stoppedAt', 'legacyNo', 'src']);
+function diffVal(k, v) {
+  if (v === '' || v == null) return '—';
+  let j = null;
+  if (/^[[{]/.test(v)) { try { j = JSON.parse(v); } catch { /* как есть */ } }
+  if (k === 'freezes' && Array.isArray(j)) return j.map(f => `${fmt(dn(f.from))} – ${dn(f.to) - dn(f.from) > 3000 ? 'бессрочно' : fmt(dn(f.to))}`).join(', ') || '—';
+  if (k === 'skips' && Array.isArray(j)) return j.map(d => (typeof d === 'string' && /^\d{4}-/.test(d) ? fmt(dn(d)) : JSON.stringify(d))).join(', ') || '—';
+  if (k === 'tags' && Array.isArray(j)) return j.map(id => db.settings.tags.find(t => t.id === id)?.name || id).join(', ') || '—';
+  if (k === 'ctags' && Array.isArray(j)) return j.map(id => (db.settings.ctags || []).find(t => t.id === id)?.name || id).join(', ') || '—';
+  if (k === 'weekdays' && Array.isArray(j)) return j.every(Boolean) ? 'все дни' : WD.filter((_, i) => j[i]).join(', ') || '—';
+  if (k === 'dayMode') return (DAY_MODES.find(m => m[0] === v) || [, v])[1];
+  if (k === 'holidays') return v === 'no' ? 'не доставлять' : 'доставлять';
+  if (k === 'openStart') return v === 'true' ? 'открытая (назначить позже)' : v;
+  if (k === 'saleKind') return SALE_KINDS[v] || v;
+  if (k === 'transfer' && j) return `от ${j.fromName || '?'}, ${j.days || ''} дн.`;
+  if (v === 'true') return 'да';
+  if (v === 'false') return 'нет';
+  if (/^\d{4}-\d\d-\d\d(T|$)/.test(v)) return fmt(dn(v.slice(0, 10)));
+  if (j) return Array.isArray(j) ? `${j.length} шт.` : 'изменено';
+  return v;
+}
+// у нового заказа не показываем то, что стоит по умолчанию
+const diffBoring = (k, v) => (k === 'persons' && (v === '0' || v === '1')) || (k === 'dayMode' && v === 'week') || (k === 'holidays' && v === 'yes') || (k === 'weekdays' && v === '[1,1,1,1,1,1,1]');
+function logDiffHtml(ch) {
+  const cards = ch.list.map(x => {
+    const name = CLIENTS.get(x.cid)?.name || x.f.name?.[1] || x.f.name?.[0] || '';
+    const what = x.t === 'c' ? (x.op === 'add' ? 'Новый клиент' : x.op === 'del' ? 'Удалён клиент' : 'Карточка клиента')
+      : (x.op === 'add' ? 'Новый заказ' : x.op === 'del' ? 'Удалён заказ' : 'Заказ');
+    const ent = Object.entries(x.f).filter(([k, [b, a]]) => !DIFF_HIDE.has(k) && !(x.op === 'add' && diffBoring(k, a)) && !(x.t === 'c' && x.op === 'add' && k === 'name'));
+    if (!ent.length && x.op === 'edit') return '';
+    const rows = ent.map(([k, [b, a]]) => {
+      const no = v => !v || v === '[]' || v === '{}';
+      const cls = x.op === 'add' || (no(b) && !no(a)) ? 'df-add' : x.op === 'del' || (!no(b) && no(a)) ? 'df-del' : 'df-mod';
+      const lab = esc(DIFF_NAMES[k] || k);
+      return x.op === 'edit' ? `<tr class="${cls}"><td>${lab}</td><td>${esc(diffVal(k, b))}</td><td>${esc(diffVal(k, a))}</td></tr>`
+        : `<tr class="${cls}"><td>${lab}</td><td>${esc(diffVal(k, x.op === 'add' ? a : b))}</td></tr>`;
+    }).join('');
+    const th = x.op === 'edit' ? '<tr><th></th><th>Было</th><th>Стало</th></tr>' : '';
+    return `<div class="df-card df-${x.op}"><b>${what}${name ? ': ' + esc(name) : ''}</b>${x.cid && CLIENTS.get(x.cid) ? ` <a data-act="jClient" data-id="${esc(x.cid)}">открыть карточку</a>` : ''}
+      ${rows ? `<table class="df-t">${th}${rows}</table>` : ''}</div>`;
+  }).join('');
+  return `<div class="tl-diff">${cards || '<div class="muted small">Видимых изменений в карточках нет.</div>'}${ch.more ? `<div class="muted small">…и ещё ${ch.more} карточек</div>` : ''}
+    <div class="muted small"><span class="df-key df-add">добавлено</span> <span class="df-key df-del">убрано</span> <span class="df-key df-mod">изменено</span></div></div>`;
 }
 const BACKUP_REASON = { hourly: 'автокопия', daily: 'начало дня', manual: 'вручную', before_import: 'перед загрузкой файла',
   before_restore: 'перед восстановлением', before_merge: 'перед объединением курсов' };
@@ -8232,6 +8438,33 @@ async function saveXlsx(fname, sheets) {
   await api('POST', '/api/open-folder', JSON.stringify({ path: p }));
   toast('Excel готов: ' + p, 'ok', 6000);
 }
+// «Список кухни» (таблица фасовки) файлом: pdf / xlsx / doc (Word открывает HTML-документ как свой)
+async function saveKitchenList(kind, lg) {
+  const D = S.pd, name = `Список кухни_${fmt(D)}${lg === 'ru' ? '' : '_' + lg}`;
+  if (lg !== 'ru') await ensureAlTr(lg, packingGroups(D).flatMap(([, l]) => l).map(r => r.o.allergen));
+  if (kind === 'xlsx') return saveXlsx(name, [sheetPacking(D, lg), sheetPackingSummary(D, lg)]);
+  const h = translateHtml(await trFreeHtml(packingPrintHtml(D), lg), lg);
+  if (kind === 'pdf') {
+    if (window.EHAndroid) { // телефон и сайт-версия: PDF делает окно печати системы
+      printIntoFrame(h, PRINT_BASE_CSS + PACK_PRINT_CSS, false, '', name);
+      toast('В окне печати выберите «Сохранить как PDF» — файл можно отправить', 'ok', 9000);
+      return;
+    }
+    const r = await api('POST', '/api/pdf', JSON.stringify({ folder: 'PDF для отправки', files: [{ name, html: h }], css: PRINT_BASE_CSS + PACK_PRINT_CSS }));
+    toast(`PDF готов: «${r.paths[0].split(/[\\/]/).pop()}» — открыта папка`, 'ok', 7000);
+    return;
+  }
+  const doc = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word"><head><meta charset="utf-8"><title>${esc(name)}</title>
+    <style>${PACK_PRINT_CSS} body { font-family: Calibri, Arial, sans-serif; } .x-t, .x-sum { border-collapse: collapse; } .x-t td, .x-t th, .x-sum td, .x-sum th { border: 1px solid #999; padding: 2px 4px; }</style></head><body>${h}</body></html>`;
+  if (window.EHAndroid) {
+    const how = await deliverFile(name + '.doc', new Blob(['\ufeff' + doc], { type: 'application/msword' }));
+    if (how !== 'cancel') toast('Word готов: ' + name, 'ok', 5000);
+    return;
+  }
+  const p = await exportFile('doc', name, { html: doc });
+  await api('POST', '/api/open-folder', JSON.stringify({ path: p }));
+  toast('Word готов: ' + p, 'ok', 6000);
+}
 async function exportFile(kind, filename, payload) {
   const r = await api('POST', '/api/export', JSON.stringify({ kind, filename, ...payload }));
   return r.path;
@@ -8655,6 +8888,21 @@ const ACT = {
       await saveXlsx(`Фасовка_${fmt(D)}${lg === 'ru' ? '' : '_' + lg}`, [sheetPacking(D, lg), sheetPackingSummary(D, lg)]);
     } catch (e) { toast('Ошибка: ' + e.message, 'bad'); }
   },
+  kitchenList: () => openModal({
+    title: `Список кухни на ${fmtLong(S.pd)}`,
+    body: `<div class="kv"><b>Язык</b><span><select class="input" name="klang" style="padding:3px 8px">${Object.entries(LANGS).map(([k, l]) => `<option value="${k}" ${(lsGet('eh_plang') || 'ru') === k ? 'selected' : ''}>${l}</option>`).join('')}</select></span></div>
+      <div class="muted small mt">Та же таблица, что в «Печать» фасовки. Выберите, каким файлом сохранить:</div>
+      <div class="row mt" style="gap:10px"><button class="btn btn-green" data-m="pdf">PDF</button><button class="btn btn-green" data-m="xlsx">Excel</button><button class="btn btn-green" data-m="doc">Word</button></div>`,
+    foot: '<button class="btn" data-act="closeModal">Отмена</button>',
+    onMount(root) {
+      $$('[data-m]', root).forEach(b => b.addEventListener('click', async () => {
+        const lg = root.querySelector('[name="klang"]').value;
+        lsSet('eh_plang', lg);
+        closeModal();
+        try { await saveKitchenList(b.dataset.m, lg); } catch (e) { toast('Ошибка: ' + e.message, 'bad', 8000); }
+      }));
+    },
+  }),
   exportBoth: () => doHandoff(['json', 'xlsx']),
   exportJson: () => doHandoff(['json']),
   exportXlsx: () => doHandoff(['xlsx']),
@@ -9320,6 +9568,13 @@ const ACT = {
   },
   ddToggle: (_d, el) => { const dd = el.closest('.dd'); const open = !dd.classList.contains('open'); $$('.dd.open').forEach(x => x.classList.remove('open')); dd.classList.toggle('open', open); },
   jPeriod: d => { S.jp = d.v; render(); },
+  jDiff: (d, el) => { // раскрыть «До / После» под строкой — и в журнале, и в окне «Что изменилось»
+    const row = el.closest('.tl-row'), nx = row && row.nextElementSibling, l = db.log.find(x => x.at + '|' + x.text.slice(0, 40) === d.k);
+    if (!row || !l || !l.ch) return;
+    if (nx && nx.classList.contains('tl-diff')) { nx.remove(); S.jOpen = ''; el.textContent = 'до / после'; return; }
+    row.insertAdjacentHTML('afterend', logDiffHtml(l.ch)); S.jOpen = d.k; el.textContent = 'скрыть';
+  },
+  jClient: d => { if (CLIENTS.get(d.id)) openClientModal(d.id); else toast('Этого клиента уже нет в базе', 'bad'); },
   showTab: d => { db.settings.hiddenViews = hiddenViews().filter(v => v !== d.v); commit(`Вкладка показана: ${TAB_NAMES[d.v] || d.v}`); applyPermsUI(); },
   jType: d => { S.jt = d.v; render(); },
   restoreBackup: d => confirmBox('Восстановить копию', `Вернуть базу к состоянию на <b>${esc(d.at ? fmtStamp(d.at) : d.v)}</b>?<br><br>
@@ -9753,7 +10008,7 @@ const archiveMonths = () => Math.max(1, parseInt(db.settings.archiveMonths, 10) 
 
 const VIEWS = {
   clients: viewClients, delivery: viewDelivery, packing: viewPacking, ending: viewEnding,
-  stats: viewStats, menu: viewMenu, menus: viewMenus, finance: viewFinance, salary: viewSalary, admin: viewAdmin, save: viewCloud, handoff: viewCloud, cloud: viewCloud, mine: viewMine, journal: viewJournal, incident: viewIncident, manager: viewManager,
+  stats: viewStats, menu: viewMenu, menus: viewMenus, finance: viewFinance, salary: viewSalary, admin: viewAdmin, hub: viewHub, save: viewCloud, handoff: viewCloud, cloud: viewCloud, mine: viewMine, journal: viewJournal, incident: viewIncident, manager: viewManager,
 };
 function render() {
   if (!canView(S.view)) S.view = firstView();
@@ -9761,6 +10016,8 @@ function render() {
   if (S.view === 'menus') fitMx();
   if (S.view === 'handoff' || S.view === 'save') startAsif();
   $$('[data-nav]').forEach(a => a.classList.toggle('active', (a.dataset.nav === S.view || (['save', 'handoff'].includes(S.view) && a.dataset.nav === 'cloud')) && a.tagName === 'A' && !a.classList.contains('logo')));
+  const hn = $('#nav [data-nav="hub"]');
+  if (hn) hn.hidden = !canView('hub'); // облако подключили позже, чем рисовали меню
   renderOperator();
   renderOwner();
   updateBell();
@@ -10270,14 +10527,17 @@ const toastRaw = (msg, cls, ms) => toast(trStr(msg), cls, ms);
   try { S.local = await api('GET', '/api/local'); } catch { S.local = null; }
   S.pinKnown = devPin();
   if (devPin() && pinDue() && !window.__ehPinFresh) await pinGate(); // iPhone: PIN только что ввели для ссылки
+  if (realRole() === 'hub') { hubStart(); return; } // телефон у принтера — вместо программы экран хаба (access.js)
+  setTimeout(hubBattCheck, 30e3); setInterval(hubBattCheck, 10 * 60e3); // «На хабе мало зарядки»
   if (S.local && S.local.operator && !lsGet('eh_operator')) lsSet('eh_operator', S.local.operator);
   if (S.local && S.local.phone) {
     document.body.classList.add('phone');
     // на телефоне имя задано при установке — не спрашиваем
     if (!operator()) lsSet('eh_operator', S.local.operator || roleName());
   }
-  rebuild();
+    rebuild();
   render();
+  snapAll();
   setSaveState(db.clients.length ? 'База загружена' : '');
   startI18n();
   try { S.ai = await api('GET', '/api/ai/status'); } catch { S.ai = null; }
@@ -10292,6 +10552,7 @@ const toastRaw = (msg, cls, ms) => toast(trStr(msg), cls, ms);
   setTimeout(checkAppUpdate, 4000);
   setInterval(checkAppUpdate, 20 * 60e3);
   setTimeout(autoMenuQr, 15000);
+  setTimeout(fixCouriers1214, 20e3); setInterval(fixCouriers1214, 5 * 60e3); // после первой синхронизации — когда база у этого устройства
   setInterval(autoMenuQr, 3 * 60e3);
   askOperator(false);
   if (operator()) maybeRemind();
